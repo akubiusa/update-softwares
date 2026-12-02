@@ -47,6 +47,7 @@ The Issue is looked up in `book000/book000` by default. Set `GITHUB_REPOSITORY` 
 | `UPDATE_SOFTWARES_LOG_DIR` | Log directory. Default: `/opt/update-softwares/logs` on Linux, `%USERPROFILE%\update-softwares\logs` on Windows. |
 | `SCOOP` | scoop installation directory (Windows). Set by the scoop installer. |
 | `ISSUE_NUMBER` | Issue number. Only read by the wrapper scripts below. |
+| `UPDATE_SOFTWARES_WINGET_DRY_RUN` | Set to `1` to only list the winget packages that would be upgraded (Windows). See "Upgrading selected packages automatically". |
 
 A log file `YYYY-MM-DD.log` is written to the log directory (DEBUG level). INFO and above are also printed to the console.
 
@@ -57,20 +58,39 @@ Both scripts need `ISSUE_NUMBER` to be set, clone or update this repository on e
 - `update-softwares.sh` (Linux, run as root): clones into `/opt/update-softwares`, offers to install `git` and `python3`, installs `python3-venv` with apt when `ensurepip` is unavailable, creates a virtual environment (recreated with `python3 -m venv --clear venv` when its pip does not run), installs `requirements.txt`, and runs the tool.
 - `update-softwares.ps1` (Windows): clones into `%USERPROFILE%\update-softwares`, installs `requirements.txt` with `python -m pip`, and runs the tool with `python`.
 
-## Windows: outdated winget apps
+## Windows: winget apps
 
-After the scoop update, the tool prints the apps managed by winget that are outdated to the console and the log. **It does not update them with winget.** Update the ones you need manually.
+After the scoop update, the tool prints the apps managed by winget that are outdated to the console and the log. **It only updates the packages you list in the allowlist below.** Update the others manually.
 
 Outdated apps are shown in two sections.
 
 - auto-updatable: can be updated with `winget upgrade`
 - manual: outdated but not eligible for `winget upgrade` (for example when the installer type changed; a reinstall may be required)
 
-The names and versions are not posted to the Issue, because the Issue may be in a public repository.
+The names and versions of these outdated apps are not posted to the Issue, because the Issue may be in a public repository.
+
+### Upgrading selected packages automatically
+
+The tool upgrades a winget package only when its ID is listed in `data/winget_auto_update.txt` (next to `data/github_token.txt`; `data/` is git-ignored, so each machine keeps its own list).
+
+- One package ID per line, for example `CubeSoft.CubePDF`. Lines starting with `#` are comments, blank lines are ignored, and IDs are matched case-insensitively.
+- Each ID is a separate target: `CubeSoft.CubePDFUtility` has to be listed on its own.
+- Without the file, or with an empty one, nothing is upgraded and the behavior is unchanged.
+
+The upgrade runs after the scoop update and its Issue row, so it never changes the scoop row or counts.
+
+1. Pinned packages (`winget pin list`) are never upgraded, even when listed. If the pin list cannot be read, nothing is upgraded.
+2. Listed packages that are in the manual section are skipped.
+3. The remaining listed packages are upgraded one at a time with `winget upgrade --id <ID> -e --source winget --silent --accept-source-agreements --accept-package-agreements --disable-interactivity`, with no prompt and a 10 minute timeout per package. `--all` is never used.
+4. The outdated list is read again afterwards: a package that is still outdated counts as failed even when winget exited with code 0. A failure does not stop the other packages and is not retried; the package is a target again on the next run.
+
+The results are posted to the Issue as a `## <computer name> : winget upgrade` comment with the columns Name, ID, Installed Version, Latest Version and Result (`updated`, `failed`, `failed (could not verify)` or `skipped (<reason>)`). Only the listed packages appear in it. A package that is listed and pinned is reported as `skipped (pinned)`.
+
+Set the environment variable `UPDATE_SOFTWARES_WINGET_DRY_RUN=1` to only list the targets and the skipped packages: nothing is upgraded and nothing is posted.
 
 ### Requirements
 
-Both are required. When either is missing, the tool logs a warning and skips the report; the scoop / apt update and the Issue result are not affected. Neither is installed automatically.
+Both are required for the report and for the automatic upgrade (which also needs the `winget` command). When either is missing, the tool logs a warning and skips the report and the upgrade; the scoop / apt update and the Issue result are not affected. Neither is installed automatically.
 
 1. PowerShell 7 (`pwsh`)
 
@@ -86,7 +106,7 @@ Both are required. When either is missing, the tool logs a warning and skips the
 
 ### Excluding apps
 
-Pin an app with `winget pin` to stop it from being reported.
+Pin an app with `winget pin` to stop it from being reported or upgraded by this tool.
 
 ```powershell
 winget pin add --id <package ID>

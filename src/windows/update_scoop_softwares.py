@@ -12,6 +12,7 @@ import traceback
 
 from ..os_eol import get_os_eol_info, get_os_display_string
 from .winget_outdated import report_winget_outdated
+from .winget_upgrade import run_winget_upgrade
 
 logger = logging.getLogger(__name__)
 
@@ -476,6 +477,11 @@ def run(github_issue, hostname) -> None:
             report_winget_outdated()
         except Exception as e:
             logger.warning(f"Failed to report outdated winget packages: {e}")
+
+        try:
+            run_winget_upgrade(github_issue, hostname)
+        except Exception as e:
+            logger.warning(f"Failed to upgrade winget packages: {e}")
     except Exception as e:
         logger.error(f"An error occurred during the upgrade: {e}")
         logger.error(traceback.format_exc())

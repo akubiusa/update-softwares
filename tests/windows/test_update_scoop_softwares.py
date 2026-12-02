@@ -448,12 +448,13 @@ class TestUpdateScoopSoftwares(unittest.TestCase):
 
   @patch('src.windows.update_scoop_softwares.get_os_display_string', return_value="Windows 11-24H2")
   @patch('src.windows.update_scoop_softwares.get_os_eol_info', return_value=("2030-01-01 (1000 日後)", False))
+  @patch('src.windows.update_scoop_softwares.run_winget_upgrade')
   @patch('src.windows.update_scoop_softwares.report_winget_outdated')
   @patch('src.windows.update_scoop_softwares.cleanup_scoop', return_value=[])
   @patch('src.windows.update_scoop_softwares.get_running_apps', return_value={})
   @patch('src.windows.update_scoop_softwares.get_scoop_status', return_value=[])
   @patch('src.windows.update_scoop_softwares.update_scoop_repos', return_value=True)
-  def test_run_success_passes_operation_system(self, mock_update_repos, mock_get_status, mock_get_running_apps, mock_cleanup, mock_report_winget, mock_get_eol, mock_get_display):
+  def test_run_success_passes_operation_system(self, mock_update_repos, mock_get_status, mock_get_running_apps, mock_cleanup, mock_report_winget, mock_winget_upgrade, mock_get_eol, mock_get_display):
     """run() passes operation_system to every call.
 
     get_running_apps() calls os.getenv("SCOOP") unconditionally, even when app_names is empty.
@@ -500,6 +501,7 @@ class TestRunStatusFlow(unittest.TestCase):
       'update_scoop_apps': MagicMock(return_value={}),
       'cleanup_scoop': MagicMock(return_value=[]),
       'report_winget_outdated': MagicMock(),
+      'run_winget_upgrade': MagicMock(),
     }
     self.mocks['cleanup_scoop'].side_effect = lambda: (self.calls.cleanup(), self.cleanup_result)[1]
     self.cleanup_result = []
@@ -601,6 +603,21 @@ class TestRunStatusFlow(unittest.TestCase):
     names = [c[0] for c in self.calls.mock_calls if c[0] in ("atomic", "winget")]
     self.assertEqual(names[-1], "winget")
     self.assertEqual(names.count("winget"), 1)
+
+  def test_winget_upgrade_runs_once_after_final_status_and_report(self):
+    self.mocks['report_winget_outdated'].side_effect = lambda: self.calls.report()
+    self.mocks['run_winget_upgrade'].side_effect = lambda issue, hostname: self.calls.upgrade(issue, hostname)
+    run(self.issue, "host")
+    names = [c[0] for c in self.calls.mock_calls if c[0] in ("atomic", "report", "upgrade")]
+    self.assertEqual(names[-2:], ["report", "upgrade"])
+    self.assertEqual(names.count("upgrade"), 1)
+    self.calls.upgrade.assert_called_once_with(self.issue, "host")
+
+  def test_winget_upgrade_failure_does_not_change_scoop_status(self):
+    self.mocks['run_winget_upgrade'].side_effect = Exception("boom")
+    run(self.issue, "host")
+    self.assertEqual(self.final_status(), "success")
+    self.assertEqual(self.issue.atomic_update_with_retry.call_count, 3)
 
 
 if __name__ == '__main__':

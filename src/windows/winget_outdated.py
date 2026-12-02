@@ -170,7 +170,7 @@ def report_winget_outdated():
       pinned_ids = set()
 
     auto_updatable, manual = classify(outdated, pinned_ids)
-    lines = ["Outdated winget packages (update manually, not updated by this tool):"]
+    lines = ["Outdated winget packages (only those in data/winget_auto_update.txt are upgraded by this tool):"]
     lines += _report_section("auto-updatable (winget upgrade)", auto_updatable)
     lines += _report_section("manual (reinstall may be required)", manual)
     # print to the console and log at DEBUG for the log file (INFO would show up twice on the console)

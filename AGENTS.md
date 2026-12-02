@@ -11,7 +11,7 @@ Guidance for AI coding agents and contributors. `CLAUDE.md` imports this file, a
 
 ## Overview
 
-A Python tool that updates packages on Linux (apt) and Windows (scoop) machines and tracks the progress in a GitHub Issue. Each machine runs `python3 -m src <ISSUE_NUMBER>`, finds its own rows in the Issue table, updates them, and posts comments. After the scoop update on Windows it also prints (does not update) outdated winget apps. See `README.md` for behavior and setup.
+A Python tool that updates packages on Linux (apt) and Windows (scoop) machines and tracks the progress in a GitHub Issue. Each machine runs `python3 -m src <ISSUE_NUMBER>`, finds its own rows in the Issue table, updates them, and posts comments. After the scoop update on Windows it also prints outdated winget apps and upgrades only the winget packages listed in `data/winget_auto_update.txt`. See `README.md` for behavior and setup.
 
 ## Commands
 
@@ -29,7 +29,8 @@ CI (`.github/workflows/linux-ci.yml`, `windows-ci.yml`) runs `pytest tests/` wit
 - `src/__init__.py`: `GitHubIssue` (parses and updates the Issue table, `atomic_update_with_retry`), plus helpers (`get_github_token`, `get_real_hostname`, `is_root`, ...).
 - `src/linux/update_apt_softwares.py`: apt flow (dpkg repair, simulation, upgrade, reboot).
 - `src/windows/update_scoop_softwares.py`: scoop flow (update, running-app handling, cleanup).
-- `src/windows/winget_outdated.py`: winget report through `pwsh` and `Microsoft.WinGet.Client` (display only).
+- `src/windows/winget_outdated.py`: winget outdated detection, pin lookup and the console/log report through `pwsh` and `Microsoft.WinGet.Client` (display only).
+- `src/windows/winget_upgrade.py`: opt-in upgrade of the allowlisted winget packages (`data/winget_auto_update.txt`), verification, and the result comment.
 - `src/os_eol.py`: OS name/version detection and EOL lookup from endoflife.date.
 - `tests/`: unittest-style tests with external dependencies (requests, subprocess, os.system, winreg, psutil) mocked; Linux and Windows tests are in separate directories.
 - `update-softwares.sh` / `update-softwares.ps1`: wrapper scripts that clone or update the repository and run the tool.
@@ -41,7 +42,7 @@ CI (`.github/workflows/linux-ci.yml`, `windows-ci.yml`) runs `pytest tests/` wit
 - Docstrings and comments are English; use Google-style `Args` / `Returns` / `Raises` and keep them in sync with the implementation. Comment design intent and constraints, not what the code does.
 - Keep the Issue row format and the `<!-- update-softwares#<hostname>#<package_manager> -->` marker compatible: old 6-cell rows and new 7-cell rows (with OS EOL) are both parsed.
 - Update the Issue through `GitHubIssue.atomic_update_with_retry`, which re-reads the body to avoid clobbering concurrent updates from other machines, and re-reads it after the PATCH to verify the host's own row was reflected (retrying if not).
-- Do not put personal data or credentials in logs or Issue comments. The winget report is never posted to the Issue because the Issue repository may be public.
+- Do not put personal data or credentials in logs or Issue comments. The winget outdated report is never posted to the Issue because the Issue repository may be public; only the result of the packages targeted by the allowlist upgrade is posted (`## <computer name> : winget upgrade`), and the winget phase never changes the scoop row.
 - Add a unit test for every behavior change. Mock external commands and APIs; tests must not touch the network or the real package managers.
 - The scoop updater intentionally asks for confirmation (`input()`) before stopping a running app.
 - Update `README.md` and this file when behavior, commands or the directory layout change.
