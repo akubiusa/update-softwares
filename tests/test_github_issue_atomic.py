@@ -1,36 +1,80 @@
+import logging
 import unittest
 from unittest.mock import patch, MagicMock
 from src import GitHubIssue
 
 
-def wire_fake_issue(mock_get, mock_patch, initial_body, patch_results=None):
+def record_comment(comment_id, row_line, association="OWNER", marker="<!-- update-softwares-record -->"):
+  """Build a record comment as GitHub returns it from the comments API."""
+  return {
+    "id": comment_id,
+    "body": f"{marker}\nResult record used to restore this row.\n\n{row_line}",
+    "author_association": association,
+  }
+
+
+def body_patches(mock_patch):
+  """PATCH calls on the Issue body (record comment edits go to .../comments/{id})."""
+  return [c for c in mock_patch.call_args_list if "/comments/" not in c.args[0]]
+
+
+def wire_fake_issue(mock_get, mock_patch, initial_body, patch_results=None, comments=None):
   """
-  Make the mocked GET/PATCH behave like a GitHub Issue that stores its body.
+  Make the mocked requests behave like a GitHub Issue that stores its body and comments.
+
+  `requests.post` is patched here too (stopped by `patch.stopall` in the test's cleanup) because
+  every update creates a record comment.
 
   Args:
     mock_get: Mock for requests.get.
     mock_patch: Mock for requests.patch.
     initial_body: Body returned until a PATCH is applied.
-    patch_results: Per-PATCH outcomes in call order; calls beyond the list apply normally.
+    patch_results: Per-body-PATCH outcomes in call order; calls beyond the list apply normally.
       None applies the PATCH body, ("status", code) fails with that status code,
       ("overwrite", body) returns 200 but leaves `body` stored (a concurrent host's PATCH won).
+      PATCH calls on comments do not consume it.
+    comments: Initial comments (dicts with id, body, author_association).
 
   Returns:
-    dict: {"body": current stored body}
+    dict: {"body": stored body, "comments": stored comments, "post": mock for requests.post}
   """
-  state = {"body": initial_body}
+  state = {"body": initial_body, "comments": list(comments or [])}
   results = list(patch_results or [])
+  mock_post = patch('src.requests.post').start()
+  state["post"] = mock_post
 
-  def fake_get(*args, **kwargs):
+  def fake_get(url, **kwargs):
     response = MagicMock()
     response.status_code = 200
-    response.json.return_value = {"body": state["body"]}
+    if url.endswith("/comments"):
+      page = kwargs["params"]["page"]
+      per_page = kwargs["params"]["per_page"]
+      response.json.return_value = state["comments"][(page - 1) * per_page:page * per_page]
+    else:
+      response.json.return_value = {"body": state["body"]}
     return response
 
-  def fake_patch(*args, **kwargs):
-    result = results.pop(0) if results else None
+  def fake_post(url, **kwargs):
+    comment_id = max([c["id"] for c in state["comments"]] + [0]) + 1
+    state["comments"].append({"id": comment_id, "body": kwargs["json"]["body"], "author_association": "OWNER"})
+    response = MagicMock()
+    response.status_code = 201
+    response.json.return_value = {"id": comment_id}
+    return response
+
+  def fake_patch(url, **kwargs):
     response = MagicMock()
     response.status_code = 200
+    if "/comments/" in url:
+      comment = next((c for c in state["comments"] if c["id"] == int(url.rsplit("/", 1)[1])), None)
+      if comment is None:
+        response.status_code = 404
+        response.text = "not found"
+      else:
+        comment["body"] = kwargs["json"]["body"]
+      return response
+
+    result = results.pop(0) if results else None
     if result is None:
       state["body"] = kwargs["json"]["body"]
     elif result[0] == "status":
@@ -42,6 +86,7 @@ def wire_fake_issue(mock_get, mock_patch, initial_body, patch_results=None):
 
   mock_get.side_effect = fake_get
   mock_patch.side_effect = fake_patch
+  mock_post.side_effect = fake_post
   return state
 
 
@@ -50,6 +95,7 @@ class TestGitHubIssueAtomic(unittest.TestCase):
     self.repo_name = "test/repo"
     self.issue_number = "123"
     self.github_token = "test_token"
+    self.addCleanup(patch.stopall)
 
   @patch('src.requests.get')
   def test_github_issue_initialization(self, mock_get):
@@ -112,7 +158,7 @@ class TestGitHubIssueAtomic(unittest.TestCase):
 
     self.assertTrue(result)
     mock_patch.assert_called_once()
-    self.assertEqual(mock_get.call_count, 3)  # constructor, read, verify
+    self.assertEqual(mock_get.call_count, 5)  # constructor, read, list records, verify body, verify records
 
     updated_body = mock_patch.call_args[1]['json']['body']
     self.assertEqual(
@@ -235,7 +281,7 @@ class TestGitHubIssueAtomic(unittest.TestCase):
       )
 
     self.assertTrue(result)
-    self.assertEqual(mock_patch.call_count, 2)  # Should retry once
+    self.assertEqual(len(body_patches(mock_patch)), 2)  # Should retry once
 
   @patch('src.requests.patch')
   @patch('src.requests.get')
@@ -258,7 +304,7 @@ class TestGitHubIssueAtomic(unittest.TestCase):
         )
 
     self.assertIn("Failed to update issue body", str(context.exception))
-    self.assertEqual(mock_patch.call_count, 2)  # Should retry max_retries times
+    self.assertEqual(len(body_patches(mock_patch)), 2)  # Should retry max_retries times
 
   @patch('src.requests.patch')
   @patch('src.requests.get')
@@ -279,7 +325,7 @@ class TestGitHubIssueAtomic(unittest.TestCase):
       )
 
     self.assertTrue(result)
-    self.assertEqual(mock_patch.call_count, 2)
+    self.assertEqual(len(body_patches(mock_patch)), 2)
     self.assertEqual(
       state["body"],
       "| ✅ | Computer1 | Linux | apt | 5 | 0 | <!-- update-softwares#Computer1#apt -->"
@@ -306,7 +352,7 @@ class TestGitHubIssueAtomic(unittest.TestCase):
         )
 
     self.assertIn("Verification failed: row for Computer1#apt was not reflected", str(context.exception))
-    self.assertEqual(mock_patch.call_count, 2)
+    self.assertEqual(len(body_patches(mock_patch)), 2)
 
   @patch('src.requests.patch')
   @patch('src.requests.get')
@@ -336,7 +382,7 @@ class TestGitHubIssueAtomic(unittest.TestCase):
       )
 
     self.assertTrue(result)
-    self.assertEqual(mock_patch.call_count, 2)
+    self.assertEqual(len(body_patches(mock_patch)), 2)
     self.assertEqual(mock_patch.call_args[1]['json']['body'], row_a_after + "\n" + row_b_after)
     self.assertEqual(state["body"], row_a_after + "\n" + row_b_after)
 
@@ -490,6 +536,254 @@ class TestGitHubIssueAtomic(unittest.TestCase):
       updated_body,
       "| 🔴 | Computer1 | Windows | scoop | 13 | 0 | **2025/12/31 (20 日後)** | <!-- update-softwares#Computer1#scoop -->"
     )
+
+ROW_A_BEFORE = "| ⏳ | Computer1 | Linux | apt | 0 | 0 | <!-- update-softwares#Computer1#apt -->"
+ROW_A_AFTER = "| ✅ | Computer1 | Linux | apt | 5 | 0 | <!-- update-softwares#Computer1#apt -->"
+ROW_B_BEFORE = "| ⏳ | Computer2 | Linux | apt | 0 | 0 | <!-- update-softwares#Computer2#apt -->"
+ROW_B_AFTER = "| ✅ | Computer2 | Linux | apt | 7 | 0 | <!-- update-softwares#Computer2#apt -->"
+RECORD_HEADER = (
+  "<!-- update-softwares-record -->\n"
+  "Result record used to restore this row of the Issue table if it is overwritten by a concurrent update.\n\n"
+)
+
+
+class TestGitHubIssueRecords(unittest.TestCase):
+  """Record comments restore rows that a concurrent whole-body PATCH overwrote."""
+
+  def setUp(self):
+    self.addCleanup(patch.stopall)
+    self.mock_get = patch('src.requests.get').start()
+    self.mock_patch = patch('src.requests.patch').start()
+    patch('src.time.sleep').start()
+
+  def update_a(self, issue, **kwargs):
+    return issue.atomic_update_with_retry(
+      computer_name="Computer1", package_manager="apt", status="success", upgraded="5", failed="0", **kwargs
+    )
+
+  def new_issue(self, body, **kwargs):
+    state = wire_fake_issue(self.mock_get, self.mock_patch, body, **kwargs)
+    return GitHubIssue("test/repo", "123", "token"), state
+
+  def test_record_is_posted_before_the_body_patch_and_edited_afterwards(self):
+    issue, state = self.new_issue(ROW_A_BEFORE)
+    order = []
+    post_effect = state["post"].side_effect
+    patch_effect = self.mock_patch.side_effect
+    state["post"].side_effect = lambda *a, **k: (order.append("post-record"), post_effect(*a, **k))[1]
+    self.mock_patch.side_effect = lambda *a, **k: (
+      order.append("edit-record" if "/comments/" in a[0] else "patch-body"), patch_effect(*a, **k)
+    )[1]
+
+    self.update_a(issue)
+
+    self.assertEqual(order, ["post-record", "patch-body"])
+    self.assertEqual(state["comments"][0]["body"], RECORD_HEADER + ROW_A_AFTER)
+
+    issue.atomic_update_with_retry(
+      computer_name="Computer1", package_manager="apt", status="failed", upgraded="5", failed="1"
+    )
+
+    self.assertEqual(order, ["post-record", "patch-body", "edit-record", "patch-body"])
+    self.assertEqual(state["post"].call_count, 1)
+    self.assertEqual(len(state["comments"]), 1)
+    self.assertEqual(
+      state["comments"][0]["body"],
+      RECORD_HEADER + "| 🔴 | Computer1 | Linux | apt | 5 | 1 | <!-- update-softwares#Computer1#apt -->"
+    )
+
+  def test_stale_row_of_another_host_is_restored_from_its_record(self):
+    issue, state = self.new_issue(
+      ROW_A_BEFORE + "\n" + ROW_B_BEFORE, comments=[record_comment(1, ROW_B_AFTER)]
+    )
+
+    self.assertTrue(self.update_a(issue))
+
+    self.assertEqual(len(body_patches(self.mock_patch)), 1)
+    self.assertEqual(state["body"], ROW_A_AFTER + "\n" + ROW_B_AFTER)
+
+  def test_invalid_records_are_ignored(self):
+    row_c = "| ✅ | Computer9 | Linux | apt | 9 | 0 | <!-- update-softwares#Computer9#apt -->"
+    issue, state = self.new_issue(
+      ROW_A_BEFORE + "\n" + ROW_B_BEFORE,
+      comments=[
+        record_comment(1, ROW_B_AFTER, association="NONE"),
+        record_comment(2, ROW_B_AFTER, marker="<!-- other -->"),
+        record_comment(3, "| not a row |"),
+        record_comment(4, row_c),
+      ],
+    )
+
+    self.assertTrue(self.update_a(issue))
+
+    self.assertEqual(state["body"], ROW_A_AFTER + "\n" + ROW_B_BEFORE)
+
+  def test_record_with_the_highest_comment_id_wins(self):
+    row_b_older = "| ✅ | Computer2 | Linux | apt | 1 | 0 | <!-- update-softwares#Computer2#apt -->"
+    issue, state = self.new_issue(
+      ROW_A_BEFORE + "\n" + ROW_B_BEFORE,
+      comments=[record_comment(5, ROW_B_AFTER), record_comment(2, row_b_older)],
+    )
+
+    self.update_a(issue)
+
+    self.assertEqual(state["body"], ROW_A_AFTER + "\n" + ROW_B_AFTER)
+
+  def test_records_are_read_across_pages(self):
+    filler = [{"id": i, "body": "hello", "author_association": "OWNER"} for i in range(1, 101)]
+    issue, state = self.new_issue(
+      ROW_A_BEFORE + "\n" + ROW_B_BEFORE, comments=filler + [record_comment(101, ROW_B_AFTER)]
+    )
+
+    self.update_a(issue)
+
+    self.assertEqual(state["body"], ROW_A_AFTER + "\n" + ROW_B_AFTER)
+    pages = [c.kwargs["params"]["page"] for c in self.mock_get.call_args_list if c.args[0].endswith("/comments")]
+    self.assertIn(2, pages)
+
+  def test_record_create_failure_is_raised_after_max_retries(self):
+    issue, state = self.new_issue(ROW_A_BEFORE)
+    state["post"].side_effect = lambda *a, **k: MagicMock(status_code=500, text="boom")
+
+    with self.assertRaises(Exception) as context:
+      self.update_a(issue, max_retries=2)
+
+    self.assertEqual(str(context.exception), "Failed to write record comment: boom")
+    self.assertEqual(state["post"].call_count, 2)
+    self.assertEqual(len(body_patches(self.mock_patch)), 0)
+
+  def test_record_edit_failure_is_raised_after_max_retries(self):
+    issue, state = self.new_issue(ROW_A_BEFORE)
+    self.update_a(issue)
+    patch_effect = self.mock_patch.side_effect
+    self.mock_patch.side_effect = lambda url, **k: (
+      MagicMock(status_code=500, text="boom") if "/comments/" in url else patch_effect(url, **k)
+    )
+
+    with self.assertRaises(Exception) as context:
+      issue.atomic_update_with_retry(
+        computer_name="Computer1", package_manager="apt", status="failed", upgraded="5", failed="1", max_retries=2
+      )
+
+    self.assertEqual(str(context.exception), "Failed to write record comment: boom")
+
+  def test_comment_listing_failure_is_raised_after_max_retries(self):
+    issue, state = self.new_issue(ROW_A_BEFORE)
+    get_effect = self.mock_get.side_effect
+    self.mock_get.side_effect = lambda url, **k: (
+      MagicMock(status_code=500, text="boom") if url.endswith("/comments") else get_effect(url, **k)
+    )
+
+    with self.assertRaises(Exception) as context:
+      self.update_a(issue, max_retries=2)
+
+    self.assertEqual(str(context.exception), "Failed to list issue comments: boom")
+    self.assertEqual(len(body_patches(self.mock_patch)), 0)
+
+  def test_row_of_another_host_reverted_by_a_stale_patch_is_restored_on_the_next_attempt(self):
+    issue, state = self.new_issue(
+      ROW_A_BEFORE + "\n" + ROW_B_AFTER,
+      patch_results=[("overwrite", ROW_A_AFTER + "\n" + ROW_B_BEFORE)],
+      comments=[record_comment(1, ROW_B_AFTER)],
+    )
+
+    self.assertTrue(self.update_a(issue))
+
+    self.assertEqual(len(body_patches(self.mock_patch)), 2)
+    self.assertEqual(state["body"], ROW_A_AFTER + "\n" + ROW_B_AFTER)
+
+  def test_persistent_mismatch_of_another_host_only_logs_a_warning(self):
+    issue, state = self.new_issue(
+      ROW_A_BEFORE + "\n" + ROW_B_AFTER,
+      patch_results=[("overwrite", ROW_A_AFTER + "\n" + ROW_B_BEFORE)] * 3,
+      comments=[record_comment(1, ROW_B_AFTER)],
+    )
+
+    with self.assertLogs("src", level=logging.WARNING) as logs:
+      self.assertTrue(self.update_a(issue))
+
+    self.assertEqual(len(body_patches(self.mock_patch)), 3)
+    self.assertEqual(
+      [r.getMessage() for r in logs.records],
+      ["Rows of other hosts do not match their records after the update: Computer2#apt"]
+    )
+
+
+class TestTryUpdateRow(unittest.TestCase):
+  def setUp(self):
+    self.addCleanup(patch.stopall)
+    patch('src.requests.get').start().return_value = MagicMock(
+      status_code=200, **{"json.return_value": {"body": ROW_A_BEFORE}}
+    )
+    self.sleep = patch('src.time.sleep').start()
+    self.issue = GitHubIssue("test/repo", "123", "token")
+    self.atomic = patch.object(self.issue, "atomic_update_with_retry").start()
+    self.comment = patch.object(self.issue, "comment").start()
+    self.message = "Failed to reflect the Issue row for Computer1#apt (the upgrade result is not affected)"
+
+  def try_update(self, **kwargs):
+    return self.issue.try_update_row(
+      computer_name="Computer1", package_manager="apt", status="success", upgraded="5", failed="0", **kwargs
+    )
+
+  def test_in_flight_failure_is_a_warning_and_does_not_raise(self):
+    self.atomic.side_effect = Exception("boom")
+
+    with self.assertLogs("src", level=logging.WARNING) as logs:
+      result = self.try_update()
+
+    self.assertFalse(result)
+    self.assertEqual(self.atomic.call_count, 1)
+    self.sleep.assert_not_called()
+    self.assertEqual(
+      [r.getMessage() for r in logs.records], ["Failed to reflect the Issue row for Computer1#apt: boom"]
+    )
+    self.comment.assert_not_called()
+
+  def test_success_passes_every_argument_through(self):
+    self.atomic.return_value = True
+
+    result = self.issue.try_update_row(
+      computer_name="Computer1", package_manager="apt", status="success", upgraded="5", failed="0",
+      os_eol="eol", os_eol_critical=True, operation_system="os", final=True,
+    )
+
+    self.assertTrue(result)
+    self.atomic.assert_called_once_with(
+      computer_name="Computer1", package_manager="apt", status="success", upgraded="5", failed="0",
+      os_eol="eol", os_eol_critical=True, operation_system="os",
+    )
+
+  def test_final_update_gets_one_more_attempt(self):
+    self.atomic.side_effect = [Exception("boom"), True]
+
+    self.assertTrue(self.try_update(final=True))
+
+    self.assertEqual(self.atomic.call_count, 2)
+    self.sleep.assert_called_once_with(self.issue.RETRY_SLEEP_MULTIPLIER * 4)
+    self.comment.assert_not_called()
+
+  def test_final_update_failure_is_reported_without_the_error_text(self):
+    self.atomic.side_effect = Exception("boom")
+
+    with self.assertLogs("src", level=logging.ERROR) as logs:
+      result = self.try_update(final=True)
+
+    self.assertFalse(result)
+    self.assertEqual(self.atomic.call_count, 2)
+    self.assertEqual([r.getMessage() for r in logs.records], [f"{self.message}: boom"])
+    self.comment.assert_called_once_with(self.message)
+
+  def test_failing_report_comment_does_not_raise(self):
+    self.atomic.side_effect = Exception("boom")
+    self.comment.side_effect = Exception("no comment")
+
+    with self.assertLogs("src", level=logging.WARNING) as logs:
+      result = self.try_update(final=True)
+
+    self.assertFalse(result)
+    self.assertIn("Failed to post the row update failure comment: no comment", [r.getMessage() for r in logs.records])
+
 
 if __name__ == "__main__":
   unittest.main()

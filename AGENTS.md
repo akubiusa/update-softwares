@@ -26,7 +26,7 @@ CI (`.github/workflows/linux-ci.yml`, `windows-ci.yml`) runs `pytest tests/` wit
 ## Structure
 
 - `src/__main__.py`: entry point. Sets up logging, reads the Issue, and runs the apt or scoop updater for the package managers listed for the current host.
-- `src/__init__.py`: `GitHubIssue` (parses and updates the Issue table, `atomic_update_with_retry`), plus helpers (`get_github_token`, `get_real_hostname`, `is_root`, ...).
+- `src/__init__.py`: `GitHubIssue` (parses and updates the Issue table through `try_update_row` and `atomic_update_with_retry`, and writes the per-row record comments), plus helpers (`get_github_token`, `get_real_hostname`, `is_root`, ...).
 - `src/linux/update_apt_softwares.py`: apt flow (dpkg repair, simulation, upgrade, reboot).
 - `src/windows/update_scoop_softwares.py`: scoop flow (update, running-app handling, cleanup).
 - `src/windows/winget_outdated.py`: winget report through `pwsh` and `Microsoft.WinGet.Client` (display only).
@@ -40,7 +40,7 @@ CI (`.github/workflows/linux-ci.yml`, `windows-ci.yml`) runs `pytest tests/` wit
 - Python style: snake_case, 2-space indentation, UTF-8, LF, final newline, no trailing whitespace (`.editorconfig`). `update_scoop_softwares.py` partly uses 4 spaces; follow the surrounding code.
 - Docstrings and comments are English; use Google-style `Args` / `Returns` / `Raises` and keep them in sync with the implementation. Comment design intent and constraints, not what the code does.
 - Keep the Issue row format and the `<!-- update-softwares#<hostname>#<package_manager> -->` marker compatible: old 6-cell rows and new 7-cell rows (with OS EOL) are both parsed.
-- Update the Issue through `GitHubIssue.atomic_update_with_retry`, which re-reads the body to avoid clobbering concurrent updates from other machines, and re-reads it after the PATCH to verify the host's own row was reflected (retrying if not).
+- Update the Issue rows from `run()` through `GitHubIssue.try_update_row`, which never raises so a failure to reflect a row never stops the upgrade (the final update passes `final=True` and gets one extra attempt). `atomic_update_with_retry` re-reads the body to avoid clobbering concurrent updates from other machines, writes the runner's record comment (`<!-- update-softwares-record -->`) before the PATCH, restores other hosts' rows from trusted records, and re-reads the body and records after the PATCH to verify the rows were reflected (retrying if not). Records are untrusted comment text: accept one only with the exact marker, a trusted `author_association`, one parsable row, and a key already in the body.
 - Do not put personal data or credentials in logs or Issue comments. The winget report is never posted to the Issue because the Issue repository may be public.
 - Add a unit test for every behavior change. Mock external commands and APIs; tests must not touch the network or the real package managers.
 - The scoop updater intentionally asks for confirmation (`input()`) before stopping a running app.

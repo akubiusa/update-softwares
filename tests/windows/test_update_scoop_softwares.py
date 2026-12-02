@@ -2,8 +2,9 @@ import unittest
 import tempfile
 import json
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, call
 
+from src import GitHubIssue
 from src.windows.update_scoop_softwares import (
   ScoopStatusError,
   update_scoop_repos,
@@ -464,8 +465,8 @@ class TestUpdateScoopSoftwares(unittest.TestCase):
 
     run(github_issue, "test-host")
 
-    github_issue.atomic_update_with_retry.assert_called()
-    for call_args in github_issue.atomic_update_with_retry.call_args_list:
+    github_issue.try_update_row.assert_called()
+    for call_args in github_issue.try_update_row.call_args_list:
       self.assertEqual(call_args.kwargs["operation_system"], "Windows 11-24H2")
 
   @patch('src.windows.update_scoop_softwares.get_os_display_string', return_value="Windows 11-24H2")
@@ -477,7 +478,7 @@ class TestUpdateScoopSoftwares(unittest.TestCase):
 
     run(github_issue, "test-host")
 
-    call_args = github_issue.atomic_update_with_retry.call_args
+    call_args = github_issue.try_update_row.call_args
     self.assertEqual(call_args.kwargs["operation_system"], "Windows 11-24H2")
 
 
@@ -490,7 +491,7 @@ class TestRunStatusFlow(unittest.TestCase):
     self.calls = MagicMock()
     self.issue = MagicMock()
     self.issue.get_markdown_computer_name.return_value = "dummy-host"
-    self.issue.atomic_update_with_retry.side_effect = lambda **kwargs: self.calls.atomic(kwargs["status"])
+    self.issue.try_update_row.side_effect = lambda **kwargs: self.calls.atomic(kwargs["status"])
     self.mocks = {
       'get_os_display_string': MagicMock(return_value="Windows 11-24H2"),
       'get_os_eol_info': MagicMock(return_value=("2030-01-01", False)),
@@ -509,7 +510,7 @@ class TestRunStatusFlow(unittest.TestCase):
       self.addCleanup(patcher.stop)
 
   def final_status(self):
-    return self.issue.atomic_update_with_retry.call_args.kwargs["status"]
+    return self.issue.try_update_row.call_args.kwargs["status"]
 
   def test_cleanup_runs_after_final_status_update(self):
     run(self.issue, "host")
@@ -522,8 +523,8 @@ class TestRunStatusFlow(unittest.TestCase):
     self.mocks['update_scoop_apps'].return_value = {'a': True}
     run(self.issue, "host")
     self.assertEqual(self.final_status(), "failed")
-    self.assertEqual(self.issue.atomic_update_with_retry.call_args.kwargs["failed"], "1")
-    self.assertEqual(self.issue.atomic_update_with_retry.call_args.kwargs["upgraded"], "0")
+    self.assertEqual(self.issue.try_update_row.call_args.kwargs["failed"], "1")
+    self.assertEqual(self.issue.try_update_row.call_args.kwargs["upgraded"], "0")
 
   def test_app_no_longer_outdated_after_update_is_success(self):
     outdated = {'name': 'a', 'installed': '1', 'latest': '2', 'missing': '', 'info': ''}
@@ -531,7 +532,7 @@ class TestRunStatusFlow(unittest.TestCase):
     self.mocks['update_scoop_apps'].return_value = {'a': True}
     run(self.issue, "host")
     self.assertEqual(self.final_status(), "success")
-    self.assertEqual(self.issue.atomic_update_with_retry.call_args.kwargs["upgraded"], "1")
+    self.assertEqual(self.issue.try_update_row.call_args.kwargs["upgraded"], "1")
 
   def test_first_status_failure_marks_failed_without_updating(self):
     self.mocks['get_scoop_status'].side_effect = ScoopStatusError("Unrecognized scoop status output")
@@ -544,7 +545,7 @@ class TestRunStatusFlow(unittest.TestCase):
     self.mocks['get_scoop_status'].side_effect = [[outdated], ScoopStatusError("Unrecognized scoop status output")]
     self.mocks['update_scoop_apps'].return_value = {'a': True}
     run(self.issue, "host")
-    kwargs = self.issue.atomic_update_with_retry.call_args.kwargs
+    kwargs = self.issue.try_update_row.call_args.kwargs
     self.assertEqual(kwargs["status"], "failed")
     self.assertEqual(kwargs["upgraded"], "1")
     self.assertEqual(kwargs["failed"], "0")
@@ -594,6 +595,37 @@ class TestRunStatusFlow(unittest.TestCase):
     self.mocks['report_winget_outdated'].side_effect = Exception("boom")
     run(self.issue, "host")
     self.assertEqual(self.final_status(), "success")
+
+  def test_only_the_final_status_update_is_final(self):
+    run(self.issue, "host")
+    flags = [c.kwargs.get("final", False) for c in self.issue.try_update_row.call_args_list]
+    self.assertEqual(flags, [False, False, True])
+
+  def test_error_status_update_is_final(self):
+    self.mocks['update_scoop_repos'].side_effect = Exception("update failed")
+    run(self.issue, "host")
+    last_call = self.issue.try_update_row.call_args
+    self.assertEqual((last_call.kwargs["status"], last_call.kwargs["final"]), ("failed", True))
+
+  def test_row_update_failure_does_not_stop_the_upgrade(self):
+    row = "| ⏳ | host | Windows | scoop | 0 | 0 | <!-- update-softwares#host#scoop -->"
+    with patch('src.requests.get') as mock_get, patch('src.time.sleep'):
+      mock_get.return_value = MagicMock(status_code=200, **{"json.return_value": {"body": row}})
+      issue = GitHubIssue("test/repo", "1", "token")
+    issue.atomic_update_with_retry = MagicMock(side_effect=Exception("boom"))
+    issue.comment = MagicMock()
+    outdated = {'name': 'a', 'installed': '1', 'latest': '2', 'missing': '', 'info': ''}
+    self.mocks['get_scoop_status'].side_effect = [[outdated], []]
+    self.mocks['update_scoop_apps'].return_value = {'a': True}
+
+    with patch('src.time.sleep'):
+      run(issue, "host")
+
+    self.mocks['update_scoop_apps'].assert_called_once_with(['a'])
+    self.mocks['cleanup_scoop'].assert_called_once()
+    self.mocks['report_winget_outdated'].assert_called_once()
+    failure = "Failed to reflect the Issue row for host#scoop (the upgrade result is not affected)"
+    self.assertEqual(issue.comment.call_args_list.count(call(failure)), 1)
 
   def test_winget_report_runs_after_final_status(self):
     self.mocks['report_winget_outdated'].side_effect = lambda: self.calls.winget()

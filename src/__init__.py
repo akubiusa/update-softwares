@@ -1,7 +1,10 @@
+import logging
 import os
 import re
 import requests
 import time
+
+logger = logging.getLogger(__name__)
 
 class GitHubIssue:
   body = None
@@ -9,6 +12,10 @@ class GitHubIssue:
   initial_body_state = None
   pending_updates = None
   RETRY_SLEEP_MULTIPLIER = 0.5  # Sleep multiplier for retry backoff
+  RECORD_MARKER = "<!-- update-softwares-record -->"
+  # The Issue may be public, so only comments from accounts trusted to write it are read as records.
+  TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR")
+  COMMENTS_PER_PAGE = 100
   status_mapping = {
     "success": "✅",
     "running": "⏳",
@@ -22,6 +29,7 @@ class GitHubIssue:
     self.issue_number = issue_number
     self.github_token = github_token
     self.pending_updates = {}
+    self.record_comment_ids = {}
 
     self.body = self.__get_issue_body()
     self.initial_body_state = self.body
@@ -107,31 +115,132 @@ class GitHubIssue:
 
     return False
 
+  def _api_headers(self):
+    return {"Authorization": f"token {self.github_token}"}
+
+  def _to_row_line(self, software_update):
+    return software_update["markdown"]["raw"] + f" <!-- update-softwares#{software_update['computer_name']}#{software_update['package_manager']} -->"
+
+  def _list_issue_comments(self):
+    comments = []
+    page = 1
+    while True:
+      response = requests.get(
+        f"https://api.github.com/repos/{self.repo_name}/issues/{self.issue_number}/comments",
+        headers=self._api_headers(),
+        params={"per_page": self.COMMENTS_PER_PAGE, "page": page}
+      )
+      if response.status_code != 200:
+        raise Exception(f"Failed to list issue comments: {response.text}")
+
+      page_comments = response.json()
+      comments.extend(page_comments)
+      if len(page_comments) < self.COMMENTS_PER_PAGE:
+        return comments
+      page += 1
+
+  def _write_record(self, computer_name, package_manager, row_line):
+    """
+    Create or edit this runner's record comment for one row.
+
+    The record must be written before the Issue body PATCH so that it is never older than the body row.
+    Only the runner that owns the (computer_name, package_manager) key writes its record comment.
+    """
+    key = (computer_name, package_manager)
+    body = (
+      f"{self.RECORD_MARKER}\n"
+      "Result record used to restore this row of the Issue table if it is overwritten by a concurrent update.\n\n"
+      f"{row_line}"
+    )
+
+    comment_id = self.record_comment_ids.get(key)
+    if comment_id is not None:
+      response = requests.patch(
+        f"https://api.github.com/repos/{self.repo_name}/issues/comments/{comment_id}",
+        headers=self._api_headers(),
+        json={"body": body}
+      )
+      if response.status_code == 200:
+        return
+      if response.status_code != 404:
+        raise Exception(f"Failed to write record comment: {response.text}")
+
+    response = requests.post(
+      f"https://api.github.com/repos/{self.repo_name}/issues/{self.issue_number}/comments",
+      headers=self._api_headers(),
+      json={"body": body}
+    )
+    if response.status_code != 201:
+      raise Exception(f"Failed to write record comment: {response.text}")
+    self.record_comment_ids[key] = response.json()["id"]
+
+  def _read_records(self, comments, body_keys):
+    """
+    Pick the latest valid record per row key out of the Issue comments.
+
+    Comments are untrusted input: a record counts only if it carries the exact marker line,
+    comes from a trusted author association, parses into exactly one row and names a row
+    that already exists in the body (a record never adds a row).
+
+    Returns:
+      dict: {(computer_name, package_manager): software_update} of the record with the highest comment id.
+    """
+    records = {}
+    record_ids = {}
+    for comment in comments:
+      lines = [line.strip() for line in (comment.get("body") or "").splitlines() if line.strip()]
+      if len(lines) < 2 or lines[0] != self.RECORD_MARKER:
+        continue
+      if comment.get("author_association") not in self.TRUSTED_ASSOCIATIONS:
+        continue
+
+      rows = self._get_software_update_rows_from_body(lines[-1])
+      if len(rows) != 1:
+        continue
+
+      key = (rows[0]["computer_name"], rows[0]["package_manager"])
+      if key not in body_keys:
+        continue
+      if key not in record_ids or comment["id"] > record_ids[key]:
+        record_ids[key] = comment["id"]
+        records[key] = rows[0]
+
+    return records
+
   def atomic_update_with_retry(self, computer_name, package_manager, status, upgraded, failed, os_eol=None, os_eol_critical=False, max_retries=3, operation_system=None):
     """
-    Atomically update the issue body with retry logic to handle concurrent updates.
-    This method combines update processing and GitHub Issue body reflection into a single operation.
+    Update this host's row of the Issue body and restore rows that concurrent runs lost.
+
+    The whole-body PATCH cannot be made conditional, so each attempt first writes this runner's
+    record comment, then merges the latest body with the records of all runners, PATCHes it and
+    verifies the result against the body and the records read again. A stale PATCH of any runner
+    that reverts another runner's row is therefore detected and repaired by the next attempt.
+
+    Raises:
+      Exception: When this host's row is not reflected after max_retries attempts, or an API call keeps failing.
     """
+    own_key = (computer_name, package_manager)
     for retry_count in range(max_retries):
       try:
         # Get the latest issue body to check for conflicts
         current_body = self.__get_issue_body()
-        
+
         # Parse the current software updates from the latest body
         current_software_updates = self._get_software_update_rows_from_body(current_body)
-        
+
         # Find and update the specific row
         updated = False
         expected_raw = None
+        own_software_update = None
         for software_update in current_software_updates:
           if software_update["computer_name"] == computer_name and software_update["package_manager"] == package_manager:
             # Update the status
             checkmark = self._get_checkmark(status, os_eol_critical)
-            
+
             software_update["markdown"]["checkmark"] = checkmark
             software_update["markdown"]["upgraded"] = upgraded
             software_update["markdown"]["failed"] = failed
-            
+
             if os_eol is not None:
               software_update["markdown"]["os_eol"] = os_eol
 
@@ -140,42 +249,66 @@ class GitHubIssue:
 
             software_update["markdown"]["raw"] = self._build_markdown_row(software_update)
             expected_raw = software_update["markdown"]["raw"]
+            own_software_update = software_update
             updated = True
             break
-        
+
         if not updated:
           raise Exception(f"No matching software update row found for {computer_name}#{package_manager}")
-        
+
+        self._write_record(computer_name, package_manager, self._to_row_line(own_software_update))
+
+        body_keys = {(u["computer_name"], u["package_manager"]) for u in current_software_updates}
+        records = self._read_records(self._list_issue_comments(), body_keys)
+        restored_keys = []
+        for software_update in current_software_updates:
+          key = (software_update["computer_name"], software_update["package_manager"])
+          record = records.get(key)
+          if key != own_key and record is not None and record["markdown"]["raw"] != software_update["markdown"]["raw"]:
+            software_update["markdown"] = record["markdown"]
+            restored_keys.append(key)
+
         # Build the new body with updated content
         new_body = self._build_updated_body(current_body, current_software_updates)
-        
+
         # Attempt to update the issue
         response = requests.patch(
           f"https://api.github.com/repos/{self.repo_name}/issues/{self.issue_number}",
-          headers={
-            "Authorization": f"token {self.github_token}"
-          },
+          headers=self._api_headers(),
           json={
             "body": new_body
           }
         )
-        
+
         if response.status_code != 200:
           raise Exception(f"Failed to update issue body: {response.text}")
 
         # A concurrent host's PATCH built from an older body can overwrite ours even though we got 200.
-        # This only narrows the window: a PATCH landing after this re-read is still not detected.
+        # Records are written before their owner's PATCH, so a PATCH that lands before this read is detected here.
         reread_updates = self._get_software_update_rows_from_body(self.__get_issue_body())
-        actual_raw = next(
-          (u["markdown"]["raw"] for u in reread_updates
-           if u["computer_name"] == computer_name and u["package_manager"] == package_manager),
-          None
-        )
+        reread_raw = {}
+        for u in reread_updates:
+          reread_raw.setdefault((u["computer_name"], u["package_manager"]), u["markdown"]["raw"])
+        actual_raw = reread_raw.get(own_key)
         if actual_raw != expected_raw:
           raise Exception(
             f"Verification failed: row for {computer_name}#{package_manager} was not reflected. "
             f"expected: {expected_raw!r}, actual: {actual_raw!r}"
           )
+
+        reread_records = self._read_records(self._list_issue_comments(), set(reread_raw))
+        mismatched_keys = [
+          key for key, record in reread_records.items()
+          if key != own_key and reread_raw[key] != record["markdown"]["raw"]
+        ]
+        if mismatched_keys:
+          mismatched = ", ".join(f"{c}#{p}" for c, p in mismatched_keys)
+          if retry_count < max_retries - 1:
+            raise Exception(f"Verification failed: rows were not reflected for {mismatched}")
+          logger.warning(f"Rows of other hosts do not match their records after the update: {mismatched}")
+
+        if restored_keys:
+          logger.info("Restored rows from records: " + ", ".join(f"{c}#{p}" for c, p in restored_keys))
 
         self.body = new_body
         self.software_updates = current_software_updates
@@ -189,7 +322,53 @@ class GitHubIssue:
           # Wait briefly before retrying to reduce contention
           time.sleep(self.RETRY_SLEEP_MULTIPLIER * (retry_count + 1))
           continue
-    
+
+    return False
+
+  def try_update_row(self, computer_name, package_manager, status, upgraded, failed, os_eol=None, os_eol_critical=False, operation_system=None, final=False):
+    """
+    Update this host's row without ever raising, so that a failed report never stops the upgrade.
+
+    Args:
+      final: True for the last update of a run. It gets one more full attempt and, when that fails too,
+        is reported on the Issue as a row-update failure that is separate from the upgrade result.
+
+    Returns:
+      bool: True when the row was reflected.
+    """
+    def attempt():
+      return self.atomic_update_with_retry(
+        computer_name=computer_name,
+        package_manager=package_manager,
+        status=status,
+        upgraded=upgraded,
+        failed=failed,
+        os_eol=os_eol,
+        os_eol_critical=os_eol_critical,
+        operation_system=operation_system,
+      )
+
+    try:
+      return attempt()
+    except Exception as e:
+      error = e
+
+    if not final:
+      logger.warning(f"Failed to reflect the Issue row for {computer_name}#{package_manager}: {error}")
+      return False
+
+    time.sleep(self.RETRY_SLEEP_MULTIPLIER * 4)
+    try:
+      return attempt()
+    except Exception as e:
+      error = e
+
+    message = f"Failed to reflect the Issue row for {computer_name}#{package_manager} (the upgrade result is not affected)"
+    logger.error(f"{message}: {error}")
+    try:
+      self.comment(message)
+    except Exception as e:
+      logger.warning(f"Failed to post the row update failure comment: {e}")
     return False
 
   def _build_updated_body(self, body, software_updates):
@@ -206,7 +385,7 @@ class GitHubIssue:
       package_manager = m.group("package_manager")
       for software_update in software_updates:
         if software_update["computer_name"] == computer_name and software_update["package_manager"] == package_manager:
-          new_rows.append(software_update["markdown"]["raw"] + f" <!-- update-softwares#{computer_name}#{package_manager} -->")
+          new_rows.append(self._to_row_line(software_update))
           break
       else:
         new_rows.append(row)

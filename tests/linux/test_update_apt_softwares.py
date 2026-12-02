@@ -3,6 +3,7 @@ from unittest.mock import patch, MagicMock
 from subprocess import CalledProcessError
 import os
 
+from src import GitHubIssue
 from src.linux.update_apt_softwares import is_root, run_apt_update, get_apt_full_upgrade_target, run_apt_full_upgrade, _is_installed_version, is_dpkg_broken, run_dpkg_configure, run
 
 class TestUpdateAptSoftwares(unittest.TestCase):
@@ -252,12 +253,13 @@ class TestUpdateAptSoftwares(unittest.TestCase):
     )
     mock_run_apt_update.assert_not_called()
 
-    last_call = mock_issue_instance.atomic_update_with_retry.call_args_list[-1]
+    last_call = mock_issue_instance.try_update_row.call_args_list[-1]
     self.assertEqual(last_call.kwargs["computer_name"], "test-host")
     self.assertEqual(last_call.kwargs["package_manager"], "apt")
     self.assertEqual(last_call.kwargs["upgraded"], "")
     self.assertEqual(last_call.kwargs["failed"], "1")
     self.assertEqual(last_call.kwargs["status"], "failed")
+    self.assertTrue(last_call.kwargs["final"])
     self.assertIn("os_eol", last_call.kwargs)
     self.assertIn("os_eol_critical", last_call.kwargs)
 
@@ -280,9 +282,9 @@ class TestUpdateAptSoftwares(unittest.TestCase):
     run(mock_issue_instance, "test-host")
 
     mock_logger.info.assert_called()
-    mock_issue_instance.atomic_update_with_retry.assert_called()
+    mock_issue_instance.try_update_row.assert_called()
     # operation_system is passed to every call
-    for call_args in mock_issue_instance.atomic_update_with_retry.call_args_list:
+    for call_args in mock_issue_instance.try_update_row.call_args_list:
       self.assertEqual(call_args.kwargs["operation_system"], "Ubuntu 22.04.5 LTS")
 
   # Failure: not running as root
@@ -309,8 +311,9 @@ class TestUpdateAptSoftwares(unittest.TestCase):
 
     mock_logger.error.assert_called_with("An error occurred during the upgrade: Update failed")
     # operation_system is passed on the error path too
-    call_args = mock_issue_instance.atomic_update_with_retry.call_args
+    call_args = mock_issue_instance.try_update_row.call_args
     self.assertEqual(call_args.kwargs["operation_system"], "Ubuntu 22.04.5 LTS")
+    self.assertTrue(call_args.kwargs["final"])
 
   # Success: dpkg --audit prints nothing (not interrupted)
   @patch("subprocess.run")
@@ -382,8 +385,9 @@ class TestUpdateAptSoftwares(unittest.TestCase):
     self.assertFalse(run_dpkg_configure())
     mock_logger.error.assert_called_once()
 
-  def _run_with_upgrade_result(self, upgrade_ok):
-    github_issue = MagicMock()
+  def _run_with_upgrade_result(self, upgrade_ok, github_issue=None):
+    if github_issue is None:
+      github_issue = MagicMock()
     module = "src.linux.update_apt_softwares"
     with patch(f"{module}.is_root", return_value=True), \
         patch(f"{module}.get_os_eol_info", return_value=("", False)), \
@@ -403,14 +407,63 @@ class TestUpdateAptSoftwares(unittest.TestCase):
     github_issue, mock_system = self._run_with_upgrade_result(False)
 
     mock_system.assert_not_called()
-    self.assertEqual(github_issue.atomic_update_with_retry.call_args.kwargs["status"], "failed")
+    self.assertEqual(github_issue.try_update_row.call_args.kwargs["status"], "failed")
 
   # Success: a successful dist-upgrade reboots the machine
   def test_run_reboots_when_upgrade_succeeds(self):
     github_issue, mock_system = self._run_with_upgrade_result(True)
 
     mock_system.assert_called_once_with("shutdown -r 0")
-    self.assertEqual(github_issue.atomic_update_with_retry.call_args.kwargs["status"], "success")
+    self.assertEqual(github_issue.try_update_row.call_args.kwargs["status"], "success")
+
+  # Success: in-flight updates are not final, only the last update of the path is
+  def test_run_marks_only_the_last_update_as_final(self):
+    github_issue, _ = self._run_with_upgrade_result(True)
+
+    statuses = [(c.kwargs["status"], c.kwargs.get("final", False)) for c in github_issue.try_update_row.call_args_list]
+    self.assertEqual(statuses, [("running", False), ("running", False), ("success", True)])
+
+  # Success: nothing to upgrade finishes the row with a final update
+  def test_run_nothing_to_upgrade_is_a_final_update(self):
+    github_issue = MagicMock()
+    module = "src.linux.update_apt_softwares"
+    with patch(f"{module}.is_root", return_value=True), \
+        patch(f"{module}.get_os_eol_info", return_value=("", False)), \
+        patch(f"{module}.get_os_display_string", return_value="Ubuntu"), \
+        patch(f"{module}.is_dpkg_broken", return_value=False), \
+        patch(f"{module}.run_apt_update"), \
+        patch(f"{module}.get_apt_full_upgrade_target", return_value=("", [], [], [])):
+      run(github_issue, "host")
+
+    last_call = github_issue.try_update_row.call_args
+    self.assertEqual((last_call.kwargs["status"], last_call.kwargs["final"]), ("success", True))
+
+  def _real_issue_that_cannot_reflect_rows(self):
+    with patch("src.requests.get") as mock_get:
+      mock_get.return_value = MagicMock(status_code=200, **{"json.return_value": {"body": ""}})
+      github_issue = GitHubIssue("test/repo", "1", "token")
+    github_issue.atomic_update_with_retry = MagicMock(side_effect=Exception("boom"))
+    github_issue.comment = MagicMock()
+    return github_issue
+
+  # Failure: a row that cannot be reflected neither stops the upgrade nor the reboot
+  def test_run_still_reboots_when_the_row_cannot_be_reflected(self):
+    github_issue = self._real_issue_that_cannot_reflect_rows()
+
+    _, mock_system = self._run_with_upgrade_result(True, github_issue)
+
+    mock_system.assert_called_once_with("shutdown -r 0")
+    github_issue.comment.assert_called_once_with(
+      "Failed to reflect the Issue row for host#apt (the upgrade result is not affected)"
+    )
+
+  # Failure: a row that cannot be reflected does not turn a failed upgrade into anything else
+  def test_run_still_does_not_reboot_a_failed_upgrade_when_the_row_cannot_be_reflected(self):
+    github_issue = self._real_issue_that_cannot_reflect_rows()
+
+    _, mock_system = self._run_with_upgrade_result(False, github_issue)
+
+    mock_system.assert_not_called()
 
   def test_is_installed_version(self):
     self.assertFalse(_is_installed_version(None))
