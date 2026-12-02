@@ -11,7 +11,7 @@ Guidance for AI coding agents and contributors. `CLAUDE.md` imports this file, a
 
 ## Overview
 
-A Python tool that updates packages on Linux (apt) and Windows (scoop) machines and tracks the progress in a GitHub Issue. Each machine runs `python3 -m src <ISSUE_NUMBER>`, finds its own rows in the Issue table, updates them, and posts comments. After the scoop update on Windows it also prints (does not update) outdated winget apps. See `README.md` for behavior and setup.
+A Python tool that updates packages on Linux (apt) and Windows (scoop) machines and tracks the progress in a GitHub Issue. Each machine runs `python3 -m src <ISSUE_NUMBER>`, finds its own rows in the Issue table, updates them, and posts comments. After the scoop update on Windows it also prints outdated winget apps and upgrades only the winget packages listed in `data/winget_auto_update.txt`. See `README.md` for behavior and setup.
 
 ## Commands
 
@@ -29,7 +29,8 @@ CI (`.github/workflows/linux-ci.yml`, `windows-ci.yml`) runs `pytest tests/` wit
 - `src/__init__.py`: `GitHubIssue` (parses and updates the Issue table through `try_update_row` and `atomic_update_with_retry`, and writes the per-row record comments), plus helpers (`get_github_token`, `get_real_hostname`, `is_root`, ...).
 - `src/linux/update_apt_softwares.py`: apt flow (dpkg repair, simulation, upgrade, reboot).
 - `src/windows/update_scoop_softwares.py`: scoop flow (update, running-app handling, cleanup).
-- `src/windows/winget_outdated.py`: winget report through `pwsh` and `Microsoft.WinGet.Client` (display only).
+- `src/windows/winget_outdated.py`: winget outdated detection, pin lookup and the console/log report through `pwsh` and `Microsoft.WinGet.Client` (display only).
+- `src/windows/winget_upgrade.py`: opt-in upgrade of the allowlisted winget packages (`data/winget_auto_update.txt`), verification, and the result comment.
 - `src/os_eol.py`: OS name/version detection and EOL lookup from endoflife.date.
 - `tests/`: unittest-style tests with external dependencies (requests, subprocess, os.system, winreg, psutil) mocked; Linux and Windows tests are in separate directories.
 - `update-softwares.sh` / `update-softwares.ps1`: wrapper scripts that clone or update the repository and run the tool.
@@ -44,7 +45,7 @@ CI (`.github/workflows/linux-ci.yml`, `windows-ci.yml`) runs `pytest tests/` wit
 - Records are untrusted comment text: accept one only with the exact marker on the first line, at most `RECORD_MAX_BYTES`, a trusted `author_association` (`TRUSTED_ASSOCIATIONS`), one parsable row, and a key already in the body. Skip invalid ones with a warning; among valid ones the latest update time wins, then the highest id.
 - Retry waits go through `GitHubIssue._jittered`: after failed attempt n the wait is `RETRY_BASE_WAIT_SECONDS * n * random.uniform(*RETRY_JITTER_RANGE)`, with no wait before the first attempt, and the final update's extra attempt waits `RETRY_BASE_WAIT_SECONDS * (MAX_UPDATE_ATTEMPTS + 1)` with the same jitter. Never make the waits fixed again; tests patch `src.random.uniform` when they assert a wait.
 - This design is a shared spec with book000/calculate-storage: change the constants (`MAX_UPDATE_ATTEMPTS`, `RETRY_BASE_WAIT_SECONDS`, `RETRY_JITTER_RANGE`, `RECORD_MAX_BYTES`), the wait formula, the record rules or the failure-reporting wording in both repositories together. The shared failure-reporting principle: A failure to reflect a row is always reported separately from the tool's main result. update-softwares never lets it stop the upgrade and posts a separate "Failed to reflect the Issue row" comment. calculate-storage has no other work to protect, so its exit status 1 is the failure signal.
-- Do not put personal data or credentials in logs or Issue comments. The winget report is never posted to the Issue because the Issue repository may be public.
+- Do not put personal data or credentials in logs or Issue comments. The winget outdated report is never posted to the Issue because the Issue repository may be public; only the result of the packages targeted by the allowlist upgrade is posted (`## <computer name> : winget upgrade`), and the winget phase never changes the scoop row.
 - Add a unit test for every behavior change. Mock external commands and APIs; tests must not touch the network or the real package managers.
 - The scoop updater intentionally asks for confirmation (`input()`) before stopping a running app.
 - Update `README.md` and this file when behavior, commands or the directory layout change.
