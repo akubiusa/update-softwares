@@ -264,7 +264,7 @@ def run(github_issue, hostname):
 
     logger.info("Starting apt update and full upgrade...")
     # Set initial status to running
-    github_issue.atomic_update_with_retry(
+    github_issue.try_update_row(
       computer_name=hostname,
       package_manager="apt",
       upgraded="",
@@ -287,7 +287,7 @@ def run(github_issue, hostname):
         github_issue.comment(
           f"{github_issue.get_markdown_computer_name(hostname)} : dpkg の中断状態を検出し `dpkg --configure -a` を実行しましたが失敗しました。手動対応が必要です。"
         )
-        github_issue.atomic_update_with_retry(
+        github_issue.try_update_row(
           computer_name=hostname,
           package_manager="apt",
           upgraded="",
@@ -295,6 +295,7 @@ def run(github_issue, hostname):
           status="failed",
           os_eol=os_eol_info,
           os_eol_critical=is_critical,
+          final=True,
         )
         return
 
@@ -307,7 +308,7 @@ def run(github_issue, hostname):
 
     if not to_upgrade and not to_install and not to_remove:
       # No updates needed - set final status
-      github_issue.atomic_update_with_retry(
+      github_issue.try_update_row(
         computer_name=hostname,
         package_manager="apt",
         upgraded="0",
@@ -316,13 +317,14 @@ def run(github_issue, hostname):
         os_eol=os_eol_info,
         os_eol_critical=is_critical,
         operation_system=os_display,
+        final=True,
       )
       return
 
     post_github_comment(github_issue, hostname, to_upgrade, to_install, to_remove)
 
     # Update status before starting upgrade
-    github_issue.atomic_update_with_retry(
+    github_issue.try_update_row(
       computer_name=hostname,
       package_manager="apt",
       upgraded=str(len(to_upgrade)),
@@ -347,7 +349,7 @@ def run(github_issue, hostname):
     fail_count = len(to_upgrade) - diff_to_upgrade
 
     # Set final status atomically
-    github_issue.atomic_update_with_retry(
+    github_issue.try_update_row(
       computer_name=hostname,
       package_manager="apt",
       upgraded=str(diff_to_upgrade),
@@ -356,6 +358,7 @@ def run(github_issue, hostname):
       os_eol=os_eol_info,
       os_eol_critical=is_critical,
       operation_system=os_display,
+      final=True,
     )
 
     if final_status != "success":
@@ -379,7 +382,7 @@ def run(github_issue, hostname):
     os_display = get_os_display_string()
 
     # Set error status atomically
-    github_issue.atomic_update_with_retry(
+    github_issue.try_update_row(
       computer_name=hostname,
       package_manager="apt",
       upgraded="",
@@ -388,4 +391,5 @@ def run(github_issue, hostname):
       os_eol=os_eol_info,
       os_eol_critical=is_critical,
       operation_system=os_display,
+      final=True,
     )

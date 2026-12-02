@@ -9,7 +9,7 @@ This repository is a Python tool that updates apt (Linux) and scoop (Windows) pa
 
 ## What to check
 
-- **Concurrent updates**: Issue updates go through `GitHubIssue.atomic_update_with_retry`, and the row marker `<!-- update-softwares#<hostname>#<package_manager> -->` and the 6/7-cell row formats stay compatible.
+- **Concurrent updates**: Callers update Issue rows through `GitHubIssue.try_update_row` (which wraps `GitHubIssue.atomic_update_with_retry` and never raises), record comments (`<!-- update-softwares-record -->`) are written before the body PATCH, and the row marker `<!-- update-softwares#<hostname>#<package_manager> -->` and the 6/7-cell row formats stay compatible.
 - **Error handling**: failures of `subprocess` / `requests` / `os.system` calls are not swallowed; exit codes and exceptions are checked, and a failure is reflected in the Issue status.
 - **Secrets and privacy**: no GitHub token (`data/github_token.txt`) in the diff, and no credentials or personal data in logs or Issue comments. The winget report must not be posted to the Issue.
 - **Platform separation**: Linux (apt) and Windows (scoop / winget) logic stay in their own modules, and a change for one does not break the other.
