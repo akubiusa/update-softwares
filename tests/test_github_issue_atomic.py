@@ -1,6 +1,6 @@
 import logging
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, call
 from src import GitHubIssue
 
 
@@ -641,6 +641,18 @@ class TestGitHubIssueRecords(unittest.TestCase):
     pages = [c.kwargs["params"]["page"] for c in self.mock_get.call_args_list if c.args[0].endswith("/comments")]
     self.assertIn(2, pages)
 
+  def test_retry_waits_are_jittered_per_attempt(self):
+    issue, _ = self.new_issue(ROW_A_BEFORE, patch_results=[("status", 409), ("status", 409)])
+
+    with patch('src.time.sleep') as sleep, patch('src.random.uniform', side_effect=[0.5, 1.5]) as uniform:
+      self.assertTrue(self.update_a(issue))
+
+    self.assertEqual(uniform.call_args_list, [call(*issue.RETRY_JITTER_RANGE)] * 2)
+    self.assertEqual(
+      [c.args[0] for c in sleep.call_args_list],
+      [issue.RETRY_SLEEP_MULTIPLIER * 1 * 0.5, issue.RETRY_SLEEP_MULTIPLIER * 2 * 1.5]
+    )
+
   def test_record_create_failure_is_raised_after_max_retries(self):
     issue, state = self.new_issue(ROW_A_BEFORE)
     state["post"].side_effect = lambda *a, **k: MagicMock(status_code=500, text="boom")
@@ -757,11 +769,28 @@ class TestTryUpdateRow(unittest.TestCase):
   def test_final_update_gets_one_more_attempt(self):
     self.atomic.side_effect = [Exception("boom"), True]
 
-    self.assertTrue(self.try_update(final=True))
+    with patch('src.random.uniform', return_value=1.25) as uniform:
+      self.assertTrue(self.try_update(final=True))
 
     self.assertEqual(self.atomic.call_count, 2)
-    self.sleep.assert_called_once_with(self.issue.RETRY_SLEEP_MULTIPLIER * 4)
+    uniform.assert_called_once_with(*self.issue.RETRY_JITTER_RANGE)
+    self.sleep.assert_called_once_with(self.issue.RETRY_SLEEP_MULTIPLIER * 4 * 1.25)
     self.comment.assert_not_called()
+
+  def test_final_retry_wait_is_randomized_within_the_jitter_range(self):
+    self.atomic.side_effect = [Exception("boom"), True]
+    base = self.issue.RETRY_SLEEP_MULTIPLIER * 4
+    low, high = self.issue.RETRY_JITTER_RANGE
+
+    waits = set()
+    for _ in range(20):
+      self.sleep.reset_mock()
+      self.atomic.side_effect = [Exception("boom"), True]
+      self.try_update(final=True)
+      waits.add(self.sleep.call_args.args[0])
+
+    self.assertTrue(all(base * low <= w <= base * high for w in waits))
+    self.assertGreater(len(waits), 1)
 
   def test_final_update_failure_is_reported_without_the_error_text(self):
     self.atomic.side_effect = Exception("boom")

@@ -1,5 +1,6 @@
 import logging
 import os
+import random
 import re
 import requests
 import time
@@ -12,6 +13,8 @@ class GitHubIssue:
   initial_body_state = None
   pending_updates = None
   RETRY_SLEEP_MULTIPLIER = 0.5  # Sleep multiplier for retry backoff
+  # Hosts that start together would retry in lockstep and keep colliding with fixed waits.
+  RETRY_JITTER_RANGE = (0.5, 1.5)
   RECORD_MARKER = "<!-- update-softwares-record -->"
   # The Issue may be public, so only comments from accounts trusted to write it are read as records.
   TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR")
@@ -114,6 +117,9 @@ class GitHubIssue:
         return True
 
     return False
+
+  def _jittered(self, seconds):
+    return seconds * random.uniform(*self.RETRY_JITTER_RANGE)
 
   def _api_headers(self):
     return {"Authorization": f"token {self.github_token}"}
@@ -320,7 +326,7 @@ class GitHubIssue:
           raise e
         else:
           # Wait briefly before retrying to reduce contention
-          time.sleep(self.RETRY_SLEEP_MULTIPLIER * (retry_count + 1))
+          time.sleep(self._jittered(self.RETRY_SLEEP_MULTIPLIER * (retry_count + 1)))
           continue
 
     return False
@@ -357,7 +363,7 @@ class GitHubIssue:
       logger.warning(f"Failed to reflect the Issue row for {computer_name}#{package_manager}: {error}")
       return False
 
-    time.sleep(self.RETRY_SLEEP_MULTIPLIER * 4)
+    time.sleep(self._jittered(self.RETRY_SLEEP_MULTIPLIER * 4))
     try:
       return attempt()
     except Exception as e:
