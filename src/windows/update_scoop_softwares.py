@@ -375,7 +375,7 @@ def run(github_issue, hostname) -> None:
         os_display = get_os_display_string()
 
         # Set initial status to running
-        github_issue.atomic_update_with_retry(
+        github_issue.try_update_row(
             computer_name=hostname,
             package_manager="scoop",
             upgraded="",
@@ -399,7 +399,7 @@ def run(github_issue, hostname) -> None:
         print(f"Not running applications: {len(not_running_apps)}")
 
         # Update status before starting upgrades
-        github_issue.atomic_update_with_retry(
+        github_issue.try_update_row(
             computer_name=hostname,
             package_manager="scoop",
             upgraded=str(len(not_running_apps)),
@@ -446,7 +446,7 @@ def run(github_issue, hostname) -> None:
         status = "success" if repos_updated and failed_count == 0 and not verification_failed else "failed"
 
         # Set final status atomically
-        github_issue.atomic_update_with_retry(
+        github_issue.try_update_row(
             computer_name=hostname,
             package_manager="scoop",
             upgraded=str(success_count),
@@ -455,6 +455,7 @@ def run(github_issue, hostname) -> None:
             os_eol=os_eol_info,
             os_eol_critical=is_critical,
             operation_system=os_display,
+            final=True,
         )
 
         # Cleanup runs after the final status is set so a hang cannot leave the Issue as running; failures only produce a warning and do not affect the status
@@ -494,7 +495,7 @@ def run(github_issue, hostname) -> None:
         os_display = get_os_display_string()
 
         # Set error status atomically
-        github_issue.atomic_update_with_retry(
+        github_issue.try_update_row(
             computer_name=hostname,
             package_manager="scoop",
             upgraded="",
@@ -503,4 +504,5 @@ def run(github_issue, hostname) -> None:
             os_eol=os_eol_info,
             os_eol_critical=is_critical,
             operation_system=os_display,
+            final=True,
         )
