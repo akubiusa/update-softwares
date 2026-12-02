@@ -12,10 +12,13 @@ class GitHubIssue:
   software_updates = None
   initial_body_state = None
   pending_updates = None
-  RETRY_SLEEP_MULTIPLIER = 0.5  # Sleep multiplier for retry backoff
+  # The retry constants below are shared with book000/calculate-storage, which writes to the same Issue.
+  MAX_UPDATE_ATTEMPTS = 3
+  RETRY_BASE_WAIT_SECONDS = 0.5
   # Hosts that start together would retry in lockstep and keep colliding with fixed waits.
   RETRY_JITTER_RANGE = (0.5, 1.5)
   RECORD_MARKER = "<!-- update-softwares-record -->"
+  RECORD_MAX_BYTES = 1024
   # The Issue may be public, so only comments from accounts trusted to write it are read as records.
   TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR")
   COMMENTS_PER_PAGE = 100
@@ -33,6 +36,7 @@ class GitHubIssue:
     self.github_token = github_token
     self.pending_updates = {}
     self.record_comment_ids = {}
+    self.written_records = {}
 
     self.body = self.__get_issue_body()
     self.initial_body_state = self.body
@@ -150,9 +154,13 @@ class GitHubIssue:
     Create or edit this runner's record comment for one row.
 
     The record must be written before the Issue body PATCH so that it is never older than the body row.
-    Only the runner that owns the (computer_name, package_manager) key writes its record comment.
+    Only the runner that owns the (computer_name, package_manager) key writes its record comment,
+    and it skips the write when the row line is the one it wrote last.
     """
     key = (computer_name, package_manager)
+    if self.written_records.get(key) == row_line:
+      return
+
     body = (
       f"{self.RECORD_MARKER}\n"
       "Result record used to restore this row of the Issue table if it is overwritten by a concurrent update.\n\n"
@@ -167,6 +175,7 @@ class GitHubIssue:
         json={"body": body}
       )
       if response.status_code == 200:
+        self.written_records[key] = row_line
         return
       if response.status_code != 404:
         raise Exception(f"Failed to write record comment: {response.text}")
@@ -179,41 +188,48 @@ class GitHubIssue:
     if response.status_code != 201:
       raise Exception(f"Failed to write record comment: {response.text}")
     self.record_comment_ids[key] = response.json()["id"]
+    self.written_records[key] = row_line
 
   def _read_records(self, comments, body_keys):
     """
     Pick the latest valid record per row key out of the Issue comments.
 
     Comments are untrusted input: a record counts only if it carries the exact marker line,
-    comes from a trusted author association, parses into exactly one row and names a row
-    that already exists in the body (a record never adds a row).
+    is at most RECORD_MAX_BYTES, comes from a trusted author association, parses into one row
+    and names a row that already exists in the body (a record never adds a row).
+    A comment with the marker that fails these checks is skipped with a warning.
 
     Returns:
-      dict: {(computer_name, package_manager): software_update} of the record with the highest comment id.
+      dict: {(computer_name, package_manager): software_update} of the latest record per key
+        (latest update time, then highest comment id).
     """
     records = {}
-    record_ids = {}
+    record_order = {}
     for comment in comments:
       lines = [line.strip() for line in (comment.get("body") or "").splitlines() if line.strip()]
-      if len(lines) < 2 or lines[0] != self.RECORD_MARKER:
-        continue
-      if comment.get("author_association") not in self.TRUSTED_ASSOCIATIONS:
+      if not lines or lines[0] != self.RECORD_MARKER:
         continue
 
-      rows = self._get_software_update_rows_from_body(lines[-1])
-      if len(rows) != 1:
+      rows = self._get_software_update_rows_from_body(lines[-1]) if len(lines) > 1 else []
+      valid = (
+        len(rows) == 1
+        and len((comment.get("body") or "").encode("utf-8")) <= self.RECORD_MAX_BYTES
+        and comment.get("author_association") in self.TRUSTED_ASSOCIATIONS
+        and (rows[0]["computer_name"], rows[0]["package_manager"]) in body_keys
+      )
+      if not valid:
+        logger.warning(f"Skipped an invalid record comment (id {comment.get('id')})")
         continue
 
       key = (rows[0]["computer_name"], rows[0]["package_manager"])
-      if key not in body_keys:
-        continue
-      if key not in record_ids or comment["id"] > record_ids[key]:
-        record_ids[key] = comment["id"]
+      order = (comment.get("updated_at") or "", comment["id"])
+      if key not in record_order or order > record_order[key]:
+        record_order[key] = order
         records[key] = rows[0]
 
     return records
 
-  def atomic_update_with_retry(self, computer_name, package_manager, status, upgraded, failed, os_eol=None, os_eol_critical=False, max_retries=3, operation_system=None):
+  def atomic_update_with_retry(self, computer_name, package_manager, status, upgraded, failed, os_eol=None, os_eol_critical=False, max_retries=MAX_UPDATE_ATTEMPTS, operation_system=None):
     """
     Update this host's row of the Issue body and restore rows that concurrent runs lost.
 
@@ -326,7 +342,7 @@ class GitHubIssue:
           raise e
         else:
           # Wait briefly before retrying to reduce contention
-          time.sleep(self._jittered(self.RETRY_SLEEP_MULTIPLIER * (retry_count + 1)))
+          time.sleep(self._jittered(self.RETRY_BASE_WAIT_SECONDS * (retry_count + 1)))
           continue
 
     return False
@@ -363,7 +379,7 @@ class GitHubIssue:
       logger.warning(f"Failed to reflect the Issue row for {computer_name}#{package_manager}: {error}")
       return False
 
-    time.sleep(self._jittered(self.RETRY_SLEEP_MULTIPLIER * 4))
+    time.sleep(self._jittered(self.RETRY_BASE_WAIT_SECONDS * (self.MAX_UPDATE_ATTEMPTS + 1)))
     try:
       return attempt()
     except Exception as e:

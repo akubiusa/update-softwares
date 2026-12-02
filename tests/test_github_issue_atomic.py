@@ -4,13 +4,16 @@ from unittest.mock import patch, MagicMock, call
 from src import GitHubIssue
 
 
-def record_comment(comment_id, row_line, association="OWNER", marker="<!-- update-softwares-record -->"):
+def record_comment(comment_id, row_line, association="OWNER", marker="<!-- update-softwares-record -->", updated_at=None, padding=""):
   """Build a record comment as GitHub returns it from the comments API."""
-  return {
+  comment = {
     "id": comment_id,
-    "body": f"{marker}\nResult record used to restore this row.\n\n{row_line}",
+    "body": f"{marker}\nResult record used to restore this row.{padding}\n\n{row_line}",
     "author_association": association,
   }
+  if updated_at is not None:
+    comment["updated_at"] = updated_at
+  return comment
 
 
 def body_patches(mock_patch):
@@ -641,6 +644,72 @@ class TestGitHubIssueRecords(unittest.TestCase):
     pages = [c.kwargs["params"]["page"] for c in self.mock_get.call_args_list if c.args[0].endswith("/comments")]
     self.assertIn(2, pages)
 
+  def test_shared_retry_constants_match_calculate_storage(self):
+    self.assertEqual(GitHubIssue.MAX_UPDATE_ATTEMPTS, 3)
+    self.assertEqual(GitHubIssue.RETRY_BASE_WAIT_SECONDS, 0.5)
+    self.assertEqual(GitHubIssue.RETRY_JITTER_RANGE, (0.5, 1.5))
+    self.assertEqual(GitHubIssue.TRUSTED_ASSOCIATIONS, ("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"))
+    self.assertEqual(GitHubIssue.COMMENTS_PER_PAGE, 100)
+
+  def test_no_wait_before_the_first_attempt(self):
+    issue, _ = self.new_issue(ROW_A_BEFORE)
+
+    with patch('src.time.sleep') as sleep:
+      self.assertTrue(self.update_a(issue))
+
+    sleep.assert_not_called()
+
+  def test_default_max_attempts_is_three(self):
+    issue, state = self.new_issue(ROW_A_BEFORE, patch_results=[("status", 500)] * 5)
+
+    with self.assertRaises(Exception):
+      self.update_a(issue)
+
+    self.assertEqual(len(body_patches(self.mock_patch)), 3)
+
+  def test_record_write_is_skipped_when_the_row_is_unchanged(self):
+    issue, state = self.new_issue(ROW_A_BEFORE, patch_results=[("status", 409)])
+
+    self.assertTrue(self.update_a(issue))
+
+    self.assertEqual(len(body_patches(self.mock_patch)), 2)
+    self.assertEqual(state["post"].call_count, 1)
+    self.assertEqual(len(self.mock_patch.call_args_list) - len(body_patches(self.mock_patch)), 0)
+
+  def test_invalid_records_are_skipped_with_a_warning(self):
+    issue, state = self.new_issue(
+      ROW_A_BEFORE + "\n" + ROW_B_BEFORE,
+      comments=[
+        record_comment(1, ROW_B_AFTER, association="NONE"),
+        record_comment(2, ROW_B_AFTER, padding="x" * 1100),
+        record_comment(3, "| not a row |"),
+        record_comment(4, ROW_B_AFTER, marker="<!-- other -->"),
+      ],
+    )
+
+    with self.assertLogs("src", level=logging.WARNING) as logs:
+      self.update_a(issue)
+
+    self.assertEqual(
+      [r.getMessage() for r in logs.records if "invalid record" in r.getMessage()],
+      ["Skipped an invalid record comment (id 1)", "Skipped an invalid record comment (id 2)", "Skipped an invalid record comment (id 3)"] * 2
+    )
+    self.assertEqual(state["body"], ROW_A_AFTER + "\n" + ROW_B_BEFORE)
+
+  def test_record_with_the_latest_update_time_wins_before_the_comment_id(self):
+    row_b_older = "| ✅ | Computer2 | Linux | apt | 1 | 0 | <!-- update-softwares#Computer2#apt -->"
+    issue, state = self.new_issue(
+      ROW_A_BEFORE + "\n" + ROW_B_BEFORE,
+      comments=[
+        record_comment(9, row_b_older, updated_at="2026-12-02T08:00:00Z"),
+        record_comment(2, ROW_B_AFTER, updated_at="2026-12-02T09:00:00Z"),
+      ],
+    )
+
+    self.update_a(issue)
+
+    self.assertEqual(state["body"], ROW_A_AFTER + "\n" + ROW_B_AFTER)
+
   def test_retry_waits_are_jittered_per_attempt(self):
     issue, _ = self.new_issue(ROW_A_BEFORE, patch_results=[("status", 409), ("status", 409)])
 
@@ -650,7 +719,7 @@ class TestGitHubIssueRecords(unittest.TestCase):
     self.assertEqual(uniform.call_args_list, [call(*issue.RETRY_JITTER_RANGE)] * 2)
     self.assertEqual(
       [c.args[0] for c in sleep.call_args_list],
-      [issue.RETRY_SLEEP_MULTIPLIER * 1 * 0.5, issue.RETRY_SLEEP_MULTIPLIER * 2 * 1.5]
+      [issue.RETRY_BASE_WAIT_SECONDS * 1 * 0.5, issue.RETRY_BASE_WAIT_SECONDS * 2 * 1.5]
     )
 
   def test_record_create_failure_is_raised_after_max_retries(self):
@@ -774,12 +843,12 @@ class TestTryUpdateRow(unittest.TestCase):
 
     self.assertEqual(self.atomic.call_count, 2)
     uniform.assert_called_once_with(*self.issue.RETRY_JITTER_RANGE)
-    self.sleep.assert_called_once_with(self.issue.RETRY_SLEEP_MULTIPLIER * 4 * 1.25)
+    self.sleep.assert_called_once_with(self.issue.RETRY_BASE_WAIT_SECONDS * (GitHubIssue.MAX_UPDATE_ATTEMPTS + 1) * 1.25)
     self.comment.assert_not_called()
 
   def test_final_retry_wait_is_randomized_within_the_jitter_range(self):
     self.atomic.side_effect = [Exception("boom"), True]
-    base = self.issue.RETRY_SLEEP_MULTIPLIER * 4
+    base = self.issue.RETRY_BASE_WAIT_SECONDS * (GitHubIssue.MAX_UPDATE_ATTEMPTS + 1)
     low, high = self.issue.RETRY_JITTER_RANGE
 
     waits = set()
