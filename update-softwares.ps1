@@ -4,8 +4,8 @@ function Test-Command {
         [string]$command
     )
     if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
-        Write-Host "Please install $command"
-        exit 1
+        # throw, not exit: under `irm | iex` the script runs in the caller's shell, so exit would close it
+        throw "Please install $command"
     }
 }
 
@@ -15,8 +15,7 @@ Test-Command python3
 
 # Exit when $env:ISSUE_NUMBER is not defined
 if (-not $env:ISSUE_NUMBER) {
-    Write-Host "ISSUE_NUMBER is not defined. Exiting script."
-    exit 1
+    throw "ISSUE_NUMBER is not defined"
 }
 
 $userFolder = [System.Environment]::GetFolderPath('UserProfile')
@@ -37,8 +36,7 @@ else {
 # install dependencies (native command failures are not caught by $ErrorActionPreference)
 python -m pip install -r requirements.txt
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "Failed to install requirements.txt"
-    exit 1
+    throw "Failed to install requirements.txt (exit code $LASTEXITCODE)"
 }
 
 python -m src $env:ISSUE_NUMBER
